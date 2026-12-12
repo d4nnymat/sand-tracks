@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#111">
+<link rel="icon" href="data:,">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Sand Tracks · Khor Al Beidah</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css"
+  integrity="sha512-Zcn6bjR/8RZbLEpLIeOwNtzREBAJnUKESxces60Mpoj+2okopSAcSUIUOseddDm0cxnGQzxIR7vJgsLZbdLE3w==" crossorigin="anonymous">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"
+  integrity="sha512-BwHfrr4c9kmRkLw6iXFdzcdWV/PGkVgiIyIWLLlTSXzWQzxuSg4DiQUCpauz/EWjgk5TYQqX/kvn9pG1NpYfqg==" crossorigin="anonymous"></script>
+<style>
+  html, body, #map { height: 100%; margin: 0; background: #111; }
+  body { font: 15px/1.35 system-ui, -apple-system, sans-serif; color: #eee; }
+  #bar { position: fixed; left: 0; right: 0; bottom: calc(env(safe-area-inset-bottom) + 22px); z-index: 1000;
+         display: flex; gap: 8px; justify-content: center; padding: 0 8px; pointer-events: none; }
+  button { min-height: 44px; min-width: 44px; padding: 0 14px; border: 1px solid #444; border-radius: 12px;
+           background: rgba(24,24,24,.92); color: #fff; font: 600 15px system-ui, sans-serif; pointer-events: auto; }
+  button:active { background: #333; }
+  button:disabled { opacity: .5; }
+  #msg { position: fixed; top: calc(env(safe-area-inset-top) + 10px); left: 60px; right: 60px; z-index: 1000;
+         display: none; align-items: center; gap: 10px; padding: 8px 12px; border-radius: 12px;
+         background: rgba(24,24,24,.94); border: 1px solid #444; }
+  #msg.show { display: flex; }
+  #msg.err { border-color: #e53935; }
+  #msg span { flex: 1; }
+  #retry { display: none; }
+  #msg.err #retry { display: block; }
+  /* dark Leaflet chrome */
+  .leaflet-bar a, .leaflet-control-layers { background: #1c1c1c; color: #eee; border-color: #444; }
+  .leaflet-bar a { width: 44px; height: 44px; line-height: 44px; }
+  .leaflet-control-layers-toggle { width: 44px; height: 44px; filter: invert(1); }
+  .leaflet-control-layers-expanded { padding: 10px 14px; font-size: 16px; }
+  .leaflet-control-layers label { padding: 6px 0; }
+  .leaflet-popup-content-wrapper, .leaflet-popup-tip { background: #1c1c1c; color: #eee; }
+  .leaflet-popup-content table { border-collapse: collapse; }
+  .leaflet-popup-content td { padding: 2px 8px 2px 0; vertical-align: top; }
+  .leaflet-popup-content td:first-child { color: #9e9e9e; }
+  .leaflet-container a.leaflet-popup-close-button { width: 32px; height: 32px; font-size: 24px; }
+  .leaflet-control-attribution { background: rgba(0,0,0,.6) !important; color: #aaa; }
+  .leaflet-control-attribution a { color: #ccc; }
+  .hd { pointer-events: none; }
+  .hd div { width: 0; height: 0; margin: 0 auto; border: 9px solid transparent; border-bottom: 22px solid #1a73e8;
+            border-top: 0; transform-origin: 50% 100%; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="msg" role="status" aria-live="polite"><span></span><button id="retry">Retry</button></div>
+<div id="bar">
+  <button id="reload">Reload tracks</button>
+  <button id="center">Center on me</button>
+  <button id="nearest">Nearest track</button>
+</div>
+<script>
+const FALLBACK = L.latLng(25.5267, 55.6130);
+const OVERPASS = 'https://overpass-api.de/api/interpreter';
+const MAX_SPAN_M = 20000;
+const CACHE = 'overpass-v1';
+
+// ---------- map + base layers ----------
+const map = L.map('map', { preferCanvas: true, zoomControl: true }).setView(FALLBACK, 14); // z14 ≈ 3×7 km on a phone: nearest mapped tracks are ~1.5 km out
+const renderer = L.canvas({ tolerance: 8 }); // fat-finger tap target on thin lines
+const esri = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', {
+  maxZoom: 20, maxNativeZoom: 18, crossOrigin: '', attribution: 'Imagery © Esri, Maxar, Earthstar Geographics'
+}).addTo(map);
+const osm = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom: 20, maxNativeZoom: 19, crossOrigin: '', attribution: '© OpenStreetMap contributors'
+});
+L.control.layers({ 'Satellite (Esri)': esri, 'OpenStreetMap': osm }, null, { position: 'topright' }).addTo(map);
+const dataLayer = L.layerGroup().addTo(map);
+
+// ---------- status line ----------
+const msg = document.getElementById('msg'), msgText = msg.querySelector('span');
+let msgTimer;
+function status(text, { error = false, hideAfter = 0 } = {}) {
+  clearTimeout(msgTimer);
+  msgText.textContent = text;
+  msg.className = 'show' + (error ? ' err' : '');
+  if (hideAfter) msgTimer = setTimeout(() => (msg.className = ''), hideAfter);
+}
+
+// ---------- styling ----------
+const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const TRACKTYPE_COLOR = { grade1: '#00e5ff', grade2: '#00ff88', grade3: '#ffee00', grade4: '#ff9800', grade5: '#ff3df5' };
+const SURFACE_COLOR = { sand: '#ffc400', dirt: '#ff9800', ground: '#ff9800', unpaved: '#ff9800', earth: '#ff9800',
+  gravel: '#00e5ff', fine_gravel: '#00e5ff', compacted: '#00e5ff', asphalt: '#ffffff', paved: '#ffffff' };
+const ROAD_ORDER = { service: 0, unclassified: 1, path: 2, track: 3 }; // tracks drawn last = on top
+
+function lengthKm(lls) {
+  let m = 0;
+  for (let i = 1; i < lls.length; i++) m += lls[i - 1].distanceTo(lls[i]);
+  return (m / 1000).toFixed(2);
+}
+function tagPopup(title) {
+  return layer => {
+    const t = layer.feature.tags;
+    const rows = Object.entries(t).map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(v)}</td></tr>`).join('');
+    const len = layer instanceof L.Polygon ? '' : `<tr><td>length</td><td>${lengthKm(layer.getLatLngs())} km</td></tr>`;
+    return `<b>${esc(t.name || title)}</b><table>${len}${rows}</table>`;
+  };
+}
+
+function draw(data) {
+  dataLayer.clearLayers();
+  const ways = data.elements.filter(e => e.type === 'way' && e.geometry && e.tags);
+  ways.sort((a, b) => (ROAD_ORDER[a.tags.highway] ?? -1) - (ROAD_ORDER[b.tags.highway] ?? -1));
+  let tracks = 0;
+  for (const w of ways) {
+    const t = w.tags, lls = w.geometry.map(p => L.latLng(p.lat, p.lon));
+    const g = w.geometry, closed = g.length > 3 && g[0].lat === g.at(-1).lat && g[0].lon === g.at(-1).lon;
+    let layer;
+    if (t.highway) {
+      const isTrack = t.highway === 'track';
+      if (isTrack) tracks++;
+      const style = isTrack
+        ? { color: TRACKTYPE_COLOR[t.tracktype] || SURFACE_COLOR[t.surface] || '#ffea00', weight: 4, dashArray: '10 6' }
+        : t.highway === 'path' ? { color: '#ff80ab', weight: 2, dashArray: '2 6' }
+        : t.highway === 'unclassified' ? { color: '#e0e0e0', weight: 3, opacity: 0.8 }
+        : { color: '#bdbdbd', weight: 1.5, opacity: 0.5 }; // service: mostly town driveways, keep dim
+      layer = L.polyline(lls, { renderer, ...style }).bindPopup(tagPopup(isTrack ? 'Track' : t.highway));
+      layer.isTrack = isTrack;
+    } else if (t.natural === 'coastline') {
+      layer = L.polyline(lls, { renderer, color: '#4fc3f7', weight: 2, interactive: false });
+    } else if (t.natural === 'water') {
+      layer = (closed ? L.polygon : L.polyline)(lls, { renderer, color: '#1e88e5', weight: 1, fillOpacity: 0.25, interactive: false });
+    } else { // wetland / mud / beach / sand / any wetland=*
+      layer = (closed ? L.polygon : L.polyline)(lls, { renderer, color: '#ff1744', weight: 1, fillColor: '#ff1744', fillOpacity: 0.3 })
+        .bindPopup(tagPopup('Soft ground / sabkha – avoid'));
+    }
+    layer.feature = { tags: t };
+    dataLayer.addLayer(layer);
+  }
+  return tracks;
+}
+
+// ---------- Overpass ----------
+function queryBounds() { // map bounds, capped to MAX_SPAN_M around the map centre
+  const b = map.getBounds(), c = map.getCenter();
+  const dLat = MAX_SPAN_M / 2 / 111320, dLon = dLat / Math.cos(c.lat * Math.PI / 180);
+  return L.latLngBounds(
+    [Math.max(b.getSouth(), c.lat - dLat), Math.max(b.getWest(), c.lng - dLon)],
+    [Math.min(b.getNorth(), c.lat + dLat), Math.min(b.getEast(), c.lng + dLon)]);
+}
+let loadedBounds = null, loading = false;
+const reloadBtn = document.getElementById('reload');
+
+async function loadTracks() {
+  if (loading) return;
+  loading = true; reloadBtn.disabled = true;
+  const qb = queryBounds();
+  const bb = [qb.getSouth(), qb.getWest(), qb.getNorth(), qb.getEast()].map(v => v.toFixed(5)).join(',');
+  const q = `[out:json][timeout:60];(way["highway"~"^(track|path|unclassified|service)$"](${bb});` +
+    `way["natural"~"^(wetland|mud|beach|sand|coastline|water)$"](${bb});way["wetland"](${bb}););out tags geom qt;`;
+  status('Loading tracks… (Overpass can take up to a minute)');
+  const ctrl = new AbortController(), timer = setTimeout(() => ctrl.abort(), 75000);
+  try {
+    const r = await fetch(OVERPASS + '?data=' + encodeURIComponent(q), { signal: ctrl.signal });
+    if (!r.ok) throw new Error(`Overpass error ${r.status}` + (r.status === 429 || r.status === 504 ? ' (server busy)' : ''));
+    const text = await r.text();
+    const data = JSON.parse(text);
+    if (data.remark) throw new Error('Overpass: ' + data.remark); // runtime timeouts arrive as HTTP 200 + remark
+    const n = draw(data);
+    loadedBounds = qb;
+    status(`${n} tracks, ${data.elements.length} features loaded`, { hideAfter: 4000 });
+    if (window.caches) (await caches.open(CACHE)).put('last-overpass',
+      new Response(text, { headers: { 'x-bbox': bb, 'x-saved': new Date().toISOString() } })).catch(() => {});
+  } catch (e) {
+    const why = e.name === 'AbortError' ? 'Overpass timed out' : !navigator.onLine ? 'No signal' : e instanceof TypeError ? "Can't reach Overpass" : e.message;
+    status(why + (dataLayer.getLayers().length ? ' – showing last loaded tracks.' : '.'), { error: true });
+  } finally {
+    clearTimeout(timer); loading = false; reloadBtn.disabled = false;
+  }
+}
+async function loadCached() {
+  if (!window.caches) return;
+  const r = await (await caches.open(CACHE)).match('last-overpass');
+  if (!r) return;
+  const bb = r.headers.get('x-bbox').split(',').map(Number);
+  draw(JSON.parse(await r.text()));
+  loadedBounds = L.latLngBounds([bb[0], bb[1]], [bb[2], bb[3]]);
+}
+reloadBtn.onclick = loadTracks;
+document.getElementById('retry').onclick = loadTracks;
+
+// ---------- GPS ----------
+let me = FALLBACK, live = false, watchId = null, firstFix = true;
+const acc = L.circle(me, { radius: 0, color: '#1a73e8', weight: 1, fillOpacity: 0.15, interactive: false }).addTo(map);
+const head = L.marker(me, { icon: L.divIcon({ className: 'hd', html: '<div></div>', iconSize: [18, 44], iconAnchor: [9, 22] }),
+  interactive: false, keyboard: false });
+const dot = L.circleMarker(me, { radius: 8, color: '#fff', weight: 3, fillColor: '#9e9e9e', fillOpacity: 1, interactive: false }).addTo(map);
+
+function onPos(p) {
+  me = L.latLng(p.coords.latitude, p.coords.longitude); live = true;
+  dot.setLatLng(me).setStyle({ fillColor: '#1a73e8' });
+  acc.setLatLng(me).setRadius(p.coords.accuracy);
+  const h = p.coords.heading; // null on iOS / when standing still
+  if (h != null && !isNaN(h)) {
+    head.setLatLng(me).addTo(map);
+    head.getElement().firstChild.style.transform = `translateY(-11px) rotate(${h}deg)`;
+  } else head.remove();
+  if (firstFix) {
+    firstFix = false;
+    map.setView(me, map.getZoom());
+    if (!loadedBounds || !loadedBounds.contains(me)) loadTracks();
+  }
+}
+function onErr(e) {
+  if (e.code === 1) { // permission denied: stay on fallback
+    stopGps(); live = false;
+    status('Location permission denied – using 25.5267, 55.6130', { hideAfter: 5000 });
+  } else if (!live) status('Waiting for GPS…', { hideAfter: 3000 });
+}
+function startGps() {
+  if (!navigator.geolocation || watchId !== null) return;
+  watchId = navigator.geolocation.watchPosition(onPos, onErr, { enableHighAccuracy: true, maximumAge: 5000, timeout: 30000 });
+}
+function stopGps() {
+  if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+  watchId = null;
+}
+document.addEventListener('visibilitychange', () => (document.hidden ? stopGps() : startGps()));
+document.getElementById('center').onclick = () => map.setView(me, Math.max(map.getZoom(), 16));
+
+// ---------- nearest track ----------
+let nearestLine = null;
+function bearing(a, b) {
+  const r = Math.PI / 180, p1 = a.lat * r, p2 = b.lat * r, dl = (b.lng - a.lng) * r;
+  return (Math.atan2(Math.sin(dl) * Math.cos(p2), Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dl)) / r + 360) % 360;
+}
+function nearestTrack() {
+  const crs = L.CRS.EPSG3857, P = crs.project(me);
+  let best = null, bestD = Infinity;
+  dataLayer.eachLayer(l => {
+    if (!l.isTrack) return;
+    const pts = l.getLatLngs().map(ll => crs.project(ll));
+    for (let i = 1; i < pts.length; i++) {
+      const q = L.LineUtil.closestPointOnSegment(P, pts[i - 1], pts[i]), d = P.distanceTo(q);
+      if (d < bestD) { bestD = d; best = { q, layer: l }; }
+    }
+  });
+  if (nearestLine) nearestLine.remove();
+  if (!best) return status('No highway=track loaded here – tap Reload tracks.', { hideAfter: 5000 });
+  const target = crs.unproject(best.q), m = me.distanceTo(target), deg = bearing(me, target);
+  const dir = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'][Math.round(deg / 45) % 8];
+  nearestLine = L.polyline([me, target], { renderer, color: '#00e5ff', weight: 3, dashArray: '4 6', interactive: false }).addTo(map);
+  map.fitBounds(nearestLine.getBounds(), { padding: [80, 80], maxZoom: 17 });
+  const dist = m < 1000 ? `${Math.round(m)} m` : `${(m / 1000).toFixed(2)} km`;
+  status(`Nearest track: ${dist} at ${Math.round(deg)}° ${dir}` + (live ? '' : ' (from fallback position)'));
+}
+document.getElementById('nearest').onclick = nearestTrack;
+
+// ---------- boot ----------
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
+loadCached().catch(() => {}).finally(loadTracks); // show last result instantly, then refresh
+startGps();
+</script>
+</body>
+</html>
