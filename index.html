@@ -72,6 +72,7 @@ const osm = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
 });
 L.control.layers({ 'Satellite (Esri)': esri, 'OpenStreetMap': osm }, null, { position: 'topright' }).addTo(map);
 const dataLayer = L.layerGroup().addTo(map);
+map.attributionControl.addAttribution('Tracks © OpenStreetMap contributors');
 
 // ---------- status line ----------
 const msg = document.getElementById('msg'), msgText = msg.querySelector('span');
